@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1142939 FinalTerm 九路圍棋</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;font-family:system-ui,"Noto Sans TC",sans-serif;color:#f4ecdd;background:radial-gradient(circle at 50% 0,#3b4a5a,#141a22 70%);display:flex;flex-direction:column;align-items:center;padding:12px}
+h1{font-size:clamp(18px,5vw,28px);margin:8px 0}
+#info{display:flex;gap:8px;width:min(94vw,560px);justify-content:space-between;margin-bottom:8px}
+.card{flex:1;padding:8px;border-radius:10px;background:#ffffff14;text-align:center;border:2px solid transparent;transition:.3s}
+.card.on{border-color:#ffd166;box-shadow:0 0 14px #ffd16688}
+canvas{width:min(94vw,560px,68vh);aspect-ratio:1;border-radius:10px;box-shadow:0 12px 30px #0009;touch-action:manipulation;cursor:pointer}
+#msg{min-height:1.5em;margin:10px;text-align:center}
+.bar{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;max-width:560px}
+button,select{font:inherit;padding:8px 12px;border:0;border-radius:8px;background:#e9c989;color:#2b1d0e;cursor:pointer}
+details{max-width:560px;margin-top:12px;line-height:1.7}
+</style>
+</head>
+<body>
+<h1 id="title"></h1>
+<div id="info">
+  <div class="card" id="cb">⚫ 黑方<br><small>提子 <b id="capB">0</b></small></div>
+  <div class="card" id="cw">⚪ 白方<br><small>提子 <b id="capW">0</b></small></div>
+</div>
+<canvas id="board" width="720" height="720" aria-label="九路圍棋棋盤"></canvas>
+<div id="msg" role="status"></div>
+<div class="bar">
+  <select id="mode"><option value="ai">對戰電腦（你執黑）</option><option value="aiB">對戰電腦（你執白）</option><option value="pvp">雙人對戰</option></select>
+  <select id="theme"><option value="wood">木紋</option><option value="jade">翡翠</option><option value="night">星夜</option></select>
+  <button id="pass">虛手</button><button id="undo">悔棋</button><button id="resign">認輸</button><button id="new">新局</button>
+  <button id="music">🎵 音樂：開</button><button id="sfx">🔊 音效：開</button>
+</div>
+<details><summary>遊戲規則</summary>
+黑先，雙方輪流在交叉點落子。無氣的棋子會被提走。禁止自殺；禁止讓盤面重複先前的局面（打劫）。雙方連續虛手後，點選死子標記，再按「確認計分」。採數子法（棋子＋圍住的空點），白貼 7.5 目。
+</details>
+<script>
+const N=9, KOMI=7.5;
+const $=id=>document.getElementById(id);
+$('title').textContent=document.title;
+const cv=$('board'), g=cv.getContext('2d'), PAD=60, STEP=(720-PAD*2)/(N-1);
+
+/* ===== 圍棋規則（棋盤為長度 81 的陣列：0 空、1 黑、2 白） ===== */
+const near=i=>{const x=i%N,y=i/N|0,a=[];if(x>0)a.push(i-1);if(x<N-1)a.push(i+1);if(y>0)a.push(i-N);if(y<N-1)a.push(i+N);return a};
+function group(b,i){ // 取得整塊棋與它的氣
+  const seen=new Set([i]),libs=new Set(),st=[i];
+  while(st.length){for(const n of near(st.pop())){if(!b[n])libs.add(n);else if(b[n]===b[i]&&!seen.has(n)){seen.add(n);st.push(n)}}}
+  return{stones:[...seen],libs:libs.size};
+}
+function tryMove(b,i,c,history){
+  if(b[i])return{err:'這裡已經有棋子'};
+  const nb=b.slice();nb[i]=c;const dead=[];
+  for(const n of near(i)) if(nb[n]===3-c){const q=group(nb,n);if(!q.libs)q.stones.forEach(s=>{nb[s]=0;dead.push(s)})}
+  if(!group(nb,i).libs)return{err:'禁著點：不可自殺'};
+  if(history.has(nb.join('')))return{err:'打劫：不可重複先前局面'};
+  return{board:nb,dead};
+}
+function score(b,marked){
+  const t=b.map((v,i)=>marked.has(i)?0:v),own=Array(81).fill(0),seen=new Set();
+  t.forEach((v,i)=>{
+    if(v){own[i]=v;return} if(seen.has(i))return;
+    const area=[i],border=new Set();seen.add(i);
+    for(let k=0;k<area.length;k++)for(const n of near(area[k])){
+      if(t[n])border.add(t[n]);else if(!seen.has(n)){seen.add(n);area.push(n)}}
+    if(border.size===1){const c=[...border][0];area.forEach(p=>own[p]=c)}
+  });
+  return{own,black:own.filter(v=>v===1).length,white:own.filter(v=>v===2).length+KOMI};
+}
+
+/* ===== 遊戲狀態 ===== */
+let S,undoStack,fx=[],born={},hover=-1,marked,aiTimer;
+function reset(){
+  clearTimeout(aiTimer);
+  S={b:Array(81).fill(0),turn:1,cap:[0,0,0],passes:0,last:-1,hist:new Set(['0'.repeat(81)]),phase:'play'};
+  undoStack=[];marked=new Set();fx=[];born={};ui('黑方先下');queueAI();
+}
+const save=()=>undoStack.push({...S,b:S.b.slice(),cap:S.cap.slice(),hist:new Set(S.hist)});
+const name=c=>c===1?'黑方':'白方';
+const aiColor=()=>({ai:2,aiB:1})[$('mode').value]||0;
+const aiTurn=()=>S.turn===aiColor()&&S.phase==='play';
+function ui(text){
+  $('msg').textContent=text;$('capB').textContent=S.cap[1];$('capW').textContent=S.cap[2];
+  $('cb').classList.toggle('on',S.phase==='play'&&S.turn===1);
+  $('cw').classList.toggle('on',S.phase==='play'&&S.turn===2);
+  $('pass').textContent=S.phase==='mark'?'確認計分':'虛手';
+}
+function play(i){
+  const r=tryMove(S.b,i,S.turn,S.hist);
+  if(r.err){ui(r.err);sound('bad');return}
+  save();
+  const now=performance.now();born[i]=now;
+  r.dead.forEach(d=>fx.push({i:d,c:S.b[d],t:now}));
+  S.b=r.board;S.hist.add(S.b.join(''));S.cap[S.turn]+=r.dead.length;S.last=i;S.passes=0;
+  sound('stone');if(r.dead.length)sound('capture');
+  S.turn=3-S.turn;
+  const atari=near(i).some(n=>S.b[n]===S.turn&&group(S.b,n).libs===1);
+  ui(atari?'叫吃！輪到'+name(S.turn):r.dead.length?`提 ${r.dead.length} 子！輪到${name(S.turn)}`:'輪到'+name(S.turn));
+  queueAI();
+}
+function pass(){
+  if(S.phase==='mark')return finish();
+  if(S.phase!=='play')return;
+  save();sound('pass');S.passes++;S.last=-1;
+  const who=name(S.turn);S.turn=3-S.turn;
+  if(S.passes>=2){S.phase='mark';ui('點選死子做標記，完成後按「確認計分」')}
+  else{ui(who+'虛手，輪到'+name(S.turn));queueAI()}
+}
+function finish(){
+  const r=score(S.b,marked);S.phase='end';
+  const d=r.black-r.white;sound('win');
+  ui(`黑 ${r.black} 目，白 ${r.white} 目（含貼目）→ ${d>0?'黑':'白'}方勝 ${Math.abs(d)} 目`);
+}
+
+/* ===== 簡易電腦：提子 > 逃子 > 叫吃 > 佔中腹 ===== */
+function aiMove(){
+  if(!aiTurn())return;
+  let best=-1,top=0;const me_=S.turn,op=3-me_;
+  for(let i=0;i<81;i++){
+    const r=tryMove(S.b,i,me_,S.hist);if(r.err)continue;
+    if(near(i).every(n=>S.b[n]===me_))continue; // 不填自己的眼
+    const me=group(r.board,i);let v=10+Math.random()*4+r.dead.length*30;
+    for(const n of near(i)){
+      if(S.b[n]===me_&&group(S.b,n).libs===1&&me.libs>1)v+=25;
+      if(r.board[n]===op){v+=3;if(group(r.board,n).libs===1&&me.libs>1)v+=12}
+    }
+    if(me.libs===1)v-=30;
+    const x=i%9,y=i/9|0,edge=Math.min(x,y,8-x,8-y);v+=edge===0?-5:edge>=2?4:2;
+    if(v>top){top=v;best=i}
+  }
+  // 對手虛手且盤面已下很多時，電腦也虛手
+  if(best<0||(S.passes&&S.b.filter(Boolean).length>40))pass();else play(best);
+}
+function queueAI(){clearTimeout(aiTimer);if(aiTurn())aiTimer=setTimeout(aiMove,600)}
+
+/* ===== 繪圖與動畫 ===== */
+const THEMES={wood:['#e8bd74','#c99248','#4a2f12'],jade:['#9fd8bd','#4f9c7e','#123f2f'],night:['#3a4170','#171b36','#aeb8ff']};
+const pos=i=>[PAD+(i%N)*STEP,PAD+(i/N|0)*STEP];
+function stone(x,y,c,r=STEP*.46,a=1){
+  g.save();g.globalAlpha=a;g.shadowColor='#0008';g.shadowBlur=8;g.shadowOffsetY=4;
+  const q=g.createRadialGradient(x-r*.35,y-r*.35,r*.1,x,y,r);
+  q.addColorStop(0,c===1?'#777':'#fff');q.addColorStop(1,c===1?'#050505':'#c9c6bd');
+  g.fillStyle=q;g.beginPath();g.arc(x,y,r,0,7);g.fill();g.restore();
+}
+function ring(x,y,r,color,w=3){g.strokeStyle=color;g.lineWidth=w;g.beginPath();g.arc(x,y,r,0,7);g.stroke()}
+function draw(t){
+  const [c1,c2,line]=THEMES[$('theme').value];
+  const bg=g.createLinearGradient(0,0,720,720);bg.addColorStop(0,c1);bg.addColorStop(1,c2);
+  g.fillStyle=bg;g.fillRect(0,0,720,720);
+  g.strokeStyle=g.fillStyle=line;g.lineWidth=2;g.font='20px sans-serif';g.textAlign='center';g.textBaseline='middle';
+  for(let k=0;k<N;k++){const p=PAD+k*STEP;g.beginPath();g.moveTo(PAD,p);g.lineTo(720-PAD,p);g.moveTo(p,PAD);g.lineTo(p,720-PAD);g.stroke();
+    g.fillText('ABCDEFGHJ'[k],p,20);g.fillText(N-k,20,p)}
+  for(const i of [20,24,40,56,60]){g.beginPath();g.arc(...pos(i),6,0,7);g.fill()}
+  S.b.forEach((c,i)=>{if(!c)return;
+    const [x,y]=pos(i),k=Math.min(1,(t-(born[i]||0))/260),drop=1+(1-k)**2*.6;
+    stone(x,y,c,STEP*.46*drop,marked.has(i)?.35:1);
+    const age=t-(born[i]||-9999);if(age<600)ring(x,y,STEP*(.45+age/800),`rgba(255,255,255,${1-age/600})`);
+    if(i===S.last)ring(x,y,STEP*(.16+Math.sin(t/250)*.03),'#e5383b',4);
+  });
+  // 提子動畫：縮小淡出 + 粒子飛散
+  fx=fx.filter(f=>t-f.t<700);
+  for(const f of fx){const [x,y]=pos(f.i),k=(t-f.t)/700;
+    stone(x,y,f.c,STEP*.46*(1-k),1-k);
+    for(let j=0;j<8;j++){const a=j*Math.PI/4;g.fillStyle=`rgba(255,209,102,${1-k})`;g.beginPath();g.arc(x+Math.cos(a)*k*70,y+Math.sin(a)*k*70,5*(1-k),0,7);g.fill()}
+  }
+  if(S.phase!=='play'){const own=score(S.b,marked).own;own.forEach((c,i)=>{if(c&&(!S.b[i]||marked.has(i))){const [x,y]=pos(i);g.fillStyle=c===1?'#111':'#fff';g.fillRect(x-8,y-8,16,16)}})}
+  else if(hover>=0&&!S.b[hover]&&!aiTurn())stone(...pos(hover),S.turn,STEP*.44,.4);
+  requestAnimationFrame(draw);
+}
+
+/* ===== 音訊：全部用 Web Audio 即時合成，不需外部檔案 ===== */
+let ac,musicOn=true,sfxOn=true,note=0,musicTimer;
+function tone(f,dur,type='sine',vol=.2,delay=0){
+  const o=ac.createOscillator(),v=ac.createGain(),t=ac.currentTime+delay;
+  o.type=type;o.frequency.value=f;v.gain.setValueAtTime(vol,t);v.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(v).connect(ac.destination);o.start(t);o.stop(t+dur);
+}
+function sound(k){
+  if(!ac||!sfxOn)return;
+  if(k==='stone'){tone(900,.06,'triangle',.4);tone(220,.12,'sine',.4)}
+  if(k==='capture')[500,700,950].forEach((f,i)=>tone(f,.15,'square',.08,.1+i*.07));
+  if(k==='bad')tone(130,.25,'sawtooth',.15);
+  if(k==='pass')tone(440,.2,'sine',.2);
+  if(k==='win')[523,659,784,1047].forEach((f,i)=>tone(f,.5,'triangle',.2,i*.15));
+}
+// 背景音樂：五聲音階的古風旋律
+const MELODY=[294,330,392,440,392,330,294,0,440,523,587,523,440,392,440,0];
+function music(){
+  clearInterval(musicTimer);if(!ac||!musicOn)return;
+  musicTimer=setInterval(()=>{const f=MELODY[note%16];if(f)tone(f,1.4,'sine',.07);if(note%4===0)tone(note%8?110:147,2.2,'triangle',.06);note++},520);
+}
+// 瀏覽器規定：需使用者互動後才能播放聲音
+function unlock(){if(!ac){ac=new(window.AudioContext||window.webkitAudioContext)();music()}ac.resume()}
+document.addEventListener('pointerdown',unlock,{capture:true});
+
+/* ===== 操作 ===== */
+function at(e){const r=cv.getBoundingClientRect(),x=Math.round(((e.clientX-r.left)*720/r.width-PAD)/STEP),y=Math.round(((e.clientY-r.top)*720/r.height-PAD)/STEP);return x>=0&&x<N&&y>=0&&y<N?y*N+x:-1}
+cv.onpointermove=e=>hover=e.pointerType==='mouse'?at(e):-1;
+cv.onpointerleave=()=>hover=-1;
+cv.onclick=e=>{const i=at(e);if(i<0)return;
+  if(S.phase==='mark'){if(S.b[i])group(S.b,i).stones.forEach(s=>marked.has(i)&&marked.has(s)?marked.delete(s):marked.add(s))}
+  else if(S.phase==='play'&&!aiTurn())play(i)};
+$('pass').onclick=()=>{if(!aiTurn())pass()};
+$('undo').onclick=()=>{if(!undoStack.length)return;clearTimeout(aiTimer);
+  do S=undoStack.pop();while(S.turn===aiColor()&&undoStack.length);
+  marked.clear();fx=[];born={};ui('已悔棋，輪到'+name(S.turn));queueAI()};
+$('resign').onclick=()=>{if(S.phase!=='play'||aiTurn())return;S.phase='end';sound('win');ui(name(S.turn)+'認輸，'+name(3-S.turn)+'勝！')};
+$('new').onclick=reset;
+$('mode').onchange=reset;
+$('music').onclick=()=>{musicOn=!musicOn;$('music').textContent='🎵 音樂：'+(musicOn?'開':'關');music()};
+$('sfx').onclick=()=>{sfxOn=!sfxOn;$('sfx').textContent='🔊 音效：'+(sfxOn?'開':'關')};
+reset();requestAnimationFrame(draw);
+</script>
+</body>
+</html>
